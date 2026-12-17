@@ -4,24 +4,28 @@
 """
 AWS Organization - S3 VPC Endpoint Inventory
 
-Discovers:
-    - All AWS Organization accounts
-    - All OUs, including nested OUs
-    - Direct account membership per OU
-    - S3 VPC Endpoints in configured regions
-    - Gateway vs Interface endpoint types
-    - Endpoint IDs, VPC IDs, states, and associated resources
-    - Endpoint policy documents
+Features:
+    - Discovers all AWS Organization roots and OUs.
+    - Recursively discovers every nested OU.
+    - Maintains an independent OU registry.
+    - Creates one Excel worksheet for EVERY OU.
+    - Includes empty OUs with no accounts.
+    - Includes accounts directly under the Organization Root.
+    - Scans S3 VPC endpoints across configured regions.
+    - Identifies Gateway and Interface endpoints.
+    - Retrieves endpoint policies.
+    - Uses 50 concurrent account workers.
+    - Uses default AWS credentials/profile.
+    - Assumes OrganizationAccountAccessRole in member accounts.
 
-Output:
-    Excel workbook
-    - Summary worksheet
-    - One worksheet per OU
-    - One worksheet for accounts directly under the Organization Root
-
-Authentication:
-    Uses default boto3 credentials/profile.
-    Assumes OrganizationAccountAccessRole in member accounts.
+Excel:
+    - Summary worksheet.
+    - One worksheet per OU.
+    - One worksheet per Organization Root.
+    - Explicitly identifies empty OUs.
+    - One row per account/region/endpoint.
+    - Includes regions without S3 endpoints.
+    - Includes account and region errors.
 
 Requirements:
     pip install boto3 openpyxl
@@ -48,7 +52,6 @@ from openpyxl.styles import (
     Alignment
 )
 from openpyxl.utils import get_column_letter
-from openpyxl.formatting.rule import CellIsRule
 
 
 # ==========================================================
@@ -194,7 +197,7 @@ print()
 
 
 # ==========================================================
-# ORGANIZATIONS DISCOVERY
+# ORGANIZATIONS PAGINATION
 # ==========================================================
 
 def get_all_pages(client, operation, result_key, **kwargs):
@@ -204,10 +207,17 @@ def get_all_pages(client, operation, result_key, **kwargs):
     results = []
 
     for page in paginator.paginate(**kwargs):
-        results.extend(page.get(result_key, []))
+
+        results.extend(
+            page.get(result_key, [])
+        )
 
     return results
 
+
+# ==========================================================
+# ORGANIZATIONS DISCOVERY
+# ==========================================================
 
 def discover_organization():
 
@@ -225,15 +235,43 @@ def discover_organization():
     )
 
     if not roots:
-        raise RuntimeError("No AWS Organization root found.")
+        raise RuntimeError(
+            "No AWS Organization root found."
+        )
 
     organization_data = []
 
-    def walk_parent(parent_id, parent_path):
+    # Independent registry of all OUs and roots.
+    # This is NOT dependent on account discovery.
+    ou_registry = {}
 
-        # ----------------------------------------------
-        # Accounts directly attached to this parent
-        # ----------------------------------------------
+    def walk_parent(
+        parent_id,
+        parent_path,
+        parent_name,
+        parent_type
+    ):
+
+        # --------------------------------------------------
+        # Register OU/root immediately.
+        # Even empty OUs are preserved.
+        # --------------------------------------------------
+
+        ou_registry[parent_id] = {
+            "ou_id": parent_id,
+            "ou_name": parent_name,
+            "ou_path": " / ".join(parent_path),
+            "parent_id": (
+                parent_path[-2]
+                if len(parent_path) > 1
+                else ""
+            ),
+            "type": parent_type
+        }
+
+        # --------------------------------------------------
+        # Discover accounts directly under this parent.
+        # --------------------------------------------------
 
         accounts = get_all_pages(
             org,
@@ -253,13 +291,13 @@ def discover_organization():
                 "email": account.get("Email", ""),
                 "account_state": account.get("State", ""),
                 "ou_id": parent_id,
-                "ou_name": parent_path[-1],
+                "ou_name": parent_name,
                 "ou_path": " / ".join(parent_path),
             })
 
-        # ----------------------------------------------
-        # Discover child OUs recursively
-        # ----------------------------------------------
+        # --------------------------------------------------
+        # Discover child OUs recursively.
+        # --------------------------------------------------
 
         child_ous = get_all_pages(
             org,
@@ -282,38 +320,72 @@ def discover_organization():
 
             walk_parent(
                 child_id,
-                child_path
+                child_path,
+                child_name,
+                "OU"
             )
 
-    # ----------------------------------------------
-    # Start at organization root
-    # ----------------------------------------------
+    # ------------------------------------------------------
+    # Start at every organization root.
+    # ------------------------------------------------------
 
     for root in roots:
 
         root_id = root["Id"]
-        root_name = "Organization Root"
+        root_name = root["Name"]
+
+        root_path = [
+            root_name
+        ]
+
+        print(
+            f"[ORG] Discovered Root: {root_name}"
+        )
 
         walk_parent(
             root_id,
-            [root_name]
+            root_path,
+            root_name,
+            "ROOT"
         )
-
-    # Include root-level accounts in their own worksheet.
-    # They are already discovered by walk_parent.
 
     increment_counter(
         "accounts_discovered",
         len(organization_data)
     )
 
+    empty_ous = [
+        ou
+        for ou_id, ou in ou_registry.items()
+        if ou["type"] == "OU"
+        and not any(
+            account["ou_id"] == ou_id
+            for account in organization_data
+        )
+    ]
+
     print()
     print(
-        f"[ORG] Total active accounts discovered: "
+        f"[ORG] Total roots/OUs discovered: "
+        f"{len(ou_registry)}"
+    )
+
+    print(
+        f"[ORG] Total OUs discovered: "
+        f"{sum(1 for x in ou_registry.values() if x['type'] == 'OU')}"
+    )
+
+    print(
+        f"[ORG] Empty OUs discovered: "
+        f"{len(empty_ous)}"
+    )
+
+    print(
+        f"[ORG] Active accounts discovered: "
         f"{len(organization_data)}"
     )
 
-    return organization_data
+    return organization_data, ou_registry
 
 
 # ==========================================================
@@ -321,9 +393,6 @@ def discover_organization():
 # ==========================================================
 
 def get_account_session(account_id):
-
-    # If the current credentials belong to the account,
-    # use them directly rather than assuming a role.
 
     if account_id == CALLER_ACCOUNT_ID:
         return BASE_SESSION
@@ -364,8 +433,11 @@ def format_policy(policy_document):
     try:
 
         if isinstance(policy_document, str):
+
             parsed = json.loads(policy_document)
+
         else:
+
             parsed = policy_document
 
         return json.dumps(
@@ -417,6 +489,11 @@ def inspect_region(
             ]
         )
 
+        # --------------------------------------------------
+        # No endpoint found.
+        # Still create a row for this account/region.
+        # --------------------------------------------------
+
         if not endpoints:
 
             rows.append({
@@ -437,9 +514,9 @@ def inspect_region(
 
             return rows
 
-        # ----------------------------------------------
-        # One row per S3 endpoint
-        # ----------------------------------------------
+        # --------------------------------------------------
+        # One row per S3 endpoint.
+        # --------------------------------------------------
 
         for endpoint in endpoints:
 
@@ -451,10 +528,16 @@ def inspect_region(
             increment_counter("endpoints_found")
 
             if endpoint_type == "Gateway":
-                increment_counter("gateway_endpoints")
+
+                increment_counter(
+                    "gateway_endpoints"
+                )
 
             elif endpoint_type == "Interface":
-                increment_counter("interface_endpoints")
+
+                increment_counter(
+                    "interface_endpoints"
+                )
 
             policy = format_policy(
                 endpoint.get("PolicyDocument")
@@ -464,11 +547,19 @@ def inspect_region(
                 **account,
                 "region": region,
                 "endpoint_present": "YES",
-                "endpoint_id": endpoint.get("VpcEndpointId", ""),
+                "endpoint_id": endpoint.get(
+                    "VpcEndpointId", ""
+                ),
                 "endpoint_type": endpoint_type,
-                "endpoint_state": endpoint.get("State", ""),
-                "vpc_id": endpoint.get("VpcId", ""),
-                "service_name": endpoint.get("ServiceName", ""),
+                "endpoint_state": endpoint.get(
+                    "State", ""
+                ),
+                "vpc_id": endpoint.get(
+                    "VpcId", ""
+                ),
+                "service_name": endpoint.get(
+                    "ServiceName", ""
+                ),
                 "private_dns_enabled": endpoint.get(
                     "PrivateDnsEnabled", ""
                 ),
@@ -484,7 +575,7 @@ def inspect_region(
 
         return rows
 
-    except (ClientError, BotoCoreError, Exception) as exc:
+    except Exception as exc:
 
         increment_counter("errors")
 
@@ -496,7 +587,9 @@ def inspect_region(
             "endpoint_type": "",
             "endpoint_state": "",
             "vpc_id": "",
-            "service_name": f"com.amazonaws.{region}.s3",
+            "service_name": (
+                f"com.amazonaws.{region}.s3"
+            ),
             "private_dns_enabled": "",
             "subnet_ids": "",
             "route_table_ids": "",
@@ -524,7 +617,9 @@ def process_account(account):
 
     try:
 
-        session = get_account_session(account_id)
+        session = get_account_session(
+            account_id
+        )
 
         for region in REGIONS:
 
@@ -536,18 +631,23 @@ def process_account(account):
 
             all_rows.extend(rows)
 
-        increment_counter("accounts_processed")
+        increment_counter(
+            "accounts_processed"
+        )
 
     except Exception as exc:
 
-        increment_counter("accounts_failed")
+        increment_counter(
+            "accounts_failed"
+        )
+
         increment_counter("errors")
 
         print(
             f"[ERROR] Account {account_id}: {exc}"
         )
 
-        # Preserve failed accounts in the report.
+        # Preserve failed accounts in Excel.
 
         for region in REGIONS:
 
@@ -571,7 +671,7 @@ def process_account(account):
 
 
 # ==========================================================
-# EXCEL HELPERS
+# EXCEL CONFIGURATION
 # ==========================================================
 
 COLUMNS = [
@@ -618,9 +718,11 @@ COLUMN_WIDTHS = {
 }
 
 
-def safe_sheet_name(name, used_names):
+# ==========================================================
+# EXCEL WORKSHEET HELPERS
+# ==========================================================
 
-    # Excel worksheet names cannot contain these characters.
+def safe_sheet_name(name, used_names):
 
     name = re.sub(
         r'[\\/*?:\[\]]',
@@ -631,6 +733,7 @@ def safe_sheet_name(name, used_names):
     name = name.strip("'") or "OU"
 
     base = name[:31]
+
     candidate = base
 
     counter = 1
@@ -638,10 +741,17 @@ def safe_sheet_name(name, used_names):
     while candidate.lower() in used_names:
 
         suffix = f"_{counter}"
-        candidate = base[:31 - len(suffix)] + suffix
+
+        candidate = (
+            base[:31 - len(suffix)]
+            + suffix
+        )
+
         counter += 1
 
-    used_names.add(candidate.lower())
+    used_names.add(
+        candidate.lower()
+    )
 
     return candidate
 
@@ -657,6 +767,7 @@ def style_worksheet(ws):
     for cell in ws[1]:
 
         cell.fill = HEADER_FILL
+
         cell.font = HEADER_FONT
 
         cell.alignment = Alignment(
@@ -678,9 +789,10 @@ def style_worksheet(ws):
 
         ws.column_dimensions[
             column_letter
-        ].width = COLUMN_WIDTHS.get(header, 20)
-
-    # Body formatting
+        ].width = COLUMN_WIDTHS.get(
+            header,
+            20
+        )
 
     for row in ws.iter_rows(min_row=2):
 
@@ -695,79 +807,94 @@ def style_worksheet(ws):
                 wrap_text=True
             )
 
-        # Endpoint policy column
-        policy_cell = row[COLUMNS.index("Endpoint Policy")]
+        policy_cell = row[
+            COLUMNS.index("Endpoint Policy")
+        ]
 
         policy_cell.font = POLICY_FONT
 
-        # Status column
         status_cell = row[
             COLUMNS.index("S3 Endpoint Present")
         ]
 
         if status_cell.value == "YES":
+
             status_cell.fill = SUCCESS_FILL
 
         elif status_cell.value == "NO":
+
             status_cell.fill = WARNING_FILL
 
         elif status_cell.value == "ERROR":
+
             status_cell.fill = ERROR_FILL
 
-        # Type column
         type_cell = row[
             COLUMNS.index("Endpoint Type")
         ]
 
         if type_cell.value == "Gateway":
+
             type_cell.fill = SUCCESS_FILL
 
         elif type_cell.value == "Interface":
+
             type_cell.fill = SUBHEADER_FILL
 
-        # Policy and error rows can contain lengthy text.
         if policy_cell.value:
+
             ws.row_dimensions[
                 policy_cell.row
             ].height = 100
 
-        error_cell = row[COLUMNS.index("Error")]
+        error_cell = row[
+            COLUMNS.index("Error")
+        ]
 
         if error_cell.value:
+
             ws.row_dimensions[
                 error_cell.row
             ].height = 45
 
 
 # ==========================================================
-# WRITE OU WORKSHEETS
+# EXCEL ROW CREATION
 # ==========================================================
 
-def create_account_row(account, region, endpoint):
+def create_account_row(result):
 
     return [
-        account["ou_name"],
-        account["ou_path"],
-        account["account_name"],
-        account["account_id"],
-        account["email"],
-        account["account_state"],
-        region,
-        endpoint["endpoint_present"],
-        endpoint["endpoint_id"],
-        endpoint["endpoint_type"],
-        endpoint["endpoint_state"],
-        endpoint["vpc_id"],
-        endpoint["service_name"],
-        endpoint["private_dns_enabled"],
-        endpoint["subnet_ids"],
-        endpoint["route_table_ids"],
-        endpoint["policy"],
-        endpoint["error"]
+        result["ou_name"],
+        result["ou_path"],
+        result["account_name"],
+        result["account_id"],
+        result["email"],
+        result["account_state"],
+        result["region"],
+        result["endpoint_present"],
+        result["endpoint_id"],
+        result["endpoint_type"],
+        result["endpoint_state"],
+        result["vpc_id"],
+        result["service_name"],
+        result["private_dns_enabled"],
+        result["subnet_ids"],
+        result["route_table_ids"],
+        result["policy"],
+        result["error"]
     ]
 
 
-def write_excel(all_rows, accounts):
+# ==========================================================
+# WRITE EXCEL WORKBOOK
+# ==========================================================
+
+def write_excel(
+    all_rows,
+    accounts,
+    ou_registry
+):
 
     print()
     print("[EXCEL] Building workbook...")
@@ -775,46 +902,36 @@ def write_excel(all_rows, accounts):
     wb = Workbook()
 
     summary_ws = wb.active
+
     summary_ws.title = "Summary"
 
     # ------------------------------------------------------
-    # Group inventory by OU
+    # Group inventory by OU ID.
+    # Registry contains ALL OUs, including empty OUs.
     # ------------------------------------------------------
 
-    grouped_rows = {}
-
-    for account in accounts:
-
-        key = account["ou_id"]
-
-        grouped_rows.setdefault(
-            key,
-            {
-                "ou_name": account["ou_name"],
-                "ou_path": account["ou_path"],
-                "rows": []
-            }
-        )
+    grouped_rows = {
+        ou_id: []
+        for ou_id in ou_registry
+    }
 
     for result in all_rows:
 
-        key = result["ou_id"]
+        ou_id = result["ou_id"]
 
-        if key not in grouped_rows:
-            grouped_rows[key] = {
-                "ou_name": result["ou_name"],
-                "ou_path": result["ou_path"],
-                "rows": []
-            }
-
-        grouped_rows[key]["rows"].append(result)
+        grouped_rows.setdefault(
+            ou_id,
+            []
+        ).append(result)
 
     # ------------------------------------------------------
-    # Summary worksheet
+    # Summary worksheet headers.
     # ------------------------------------------------------
 
     summary_headers = [
+        "Type",
         "OU Name",
+        "OU ID",
         "OU Path",
         "Accounts",
         "Regions Checked",
@@ -822,50 +939,109 @@ def write_excel(all_rows, accounts):
         "Gateway Endpoints",
         "Interface Endpoints",
         "Regions Without Endpoint",
-        "Errors"
+        "Errors",
+        "OU Status"
     ]
 
-    summary_ws.append(summary_headers)
+    summary_ws.append(
+        summary_headers
+    )
 
-    used_names = {"summary"}
+    used_names = {
+        "summary"
+    }
 
     # ------------------------------------------------------
-    # One worksheet per OU
+    # Create one worksheet for EVERY OU and root.
     # ------------------------------------------------------
 
-    for ou_id, group in grouped_rows.items():
+    for ou_id, ou_info in ou_registry.items():
 
         sheet_name = safe_sheet_name(
-            group["ou_path"],
+            ou_info["ou_path"],
             used_names
         )
 
-        ws = wb.create_sheet(sheet_name)
+        ws = wb.create_sheet(
+            sheet_name
+        )
 
+        # Every OU gets headers, even if empty.
         ws.append(COLUMNS)
 
-        ou_rows = group["rows"]
+        ou_rows = grouped_rows.get(
+            ou_id,
+            []
+        )
+
+        # --------------------------------------------------
+        # Add endpoint inventory rows.
+        # --------------------------------------------------
 
         for result in ou_rows:
 
-            row = create_account_row(
-                result,
-                result["region"],
-                result
+            ws.append(
+                create_account_row(result)
             )
 
-            ws.append(row)
+        # --------------------------------------------------
+        # Explicitly identify empty OUs.
+        # --------------------------------------------------
+
+        ou_accounts = [
+            account
+            for account in accounts
+            if account["ou_id"] == ou_id
+        ]
+
+        if not ou_accounts:
+
+            ws.append([
+                ou_info["ou_name"],
+                ou_info["ou_path"],
+                "NO ACCOUNTS IN THIS OU",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                ""
+            ])
+
+            # Highlight the empty OU message.
+            empty_row = ws.max_row
+
+            ws.cell(
+                row=empty_row,
+                column=3
+            ).fill = WARNING_FILL
+
+            ws.cell(
+                row=empty_row,
+                column=3
+            ).font = Font(
+                bold=True,
+                color="9C6500"
+            )
+
+        # --------------------------------------------------
+        # Style OU worksheet.
+        # --------------------------------------------------
 
         style_worksheet(ws)
 
         # --------------------------------------------------
-        # OU-level summary statistics
+        # Calculate OU-level statistics.
         # --------------------------------------------------
-
-        ou_accounts = [
-            account for account in accounts
-            if account["ou_id"] == ou_id
-        ]
 
         ou_endpoints = [
             row for row in ou_rows
@@ -882,11 +1058,31 @@ def write_excel(all_rows, accounts):
             if row["endpoint_present"] == "ERROR"
         ]
 
+        regions_checked = len(ou_rows)
+
+        if not ou_accounts:
+
+            ou_status = "EMPTY OU"
+
+        elif ou_errors:
+
+            ou_status = "CHECK ERRORS"
+
+        else:
+
+            ou_status = "COMPLETE"
+
+        # --------------------------------------------------
+        # Add OU to organization summary.
+        # --------------------------------------------------
+
         summary_ws.append([
-            group["ou_name"],
-            group["ou_path"],
+            ou_info["type"],
+            ou_info["ou_name"],
+            ou_id,
+            ou_info["ou_path"],
             len(ou_accounts),
-            len(ou_accounts) * len(REGIONS),
+            regions_checked,
             len(ou_endpoints),
             sum(
                 1 for row in ou_endpoints
@@ -897,20 +1093,32 @@ def write_excel(all_rows, accounts):
                 if row["endpoint_type"] == "Interface"
             ),
             len(ou_no_endpoint),
-            len(ou_errors)
+            len(ou_errors),
+            ou_status
         ])
 
+        print(
+            f"[EXCEL] Created worksheet: "
+            f"{sheet_name} "
+            f"({len(ou_accounts)} accounts)"
+        )
+
     # ------------------------------------------------------
-    # Summary styling
+    # Style summary worksheet.
     # ------------------------------------------------------
 
     summary_ws.freeze_panes = "A2"
+
     summary_ws.sheet_view.showGridLines = False
-    summary_ws.auto_filter.ref = summary_ws.dimensions
+
+    summary_ws.auto_filter.ref = (
+        summary_ws.dimensions
+    )
 
     for cell in summary_ws[1]:
 
         cell.fill = HEADER_FILL
+
         cell.font = HEADER_FONT
 
         cell.alignment = Alignment(
@@ -922,7 +1130,18 @@ def write_excel(all_rows, accounts):
     summary_ws.row_dimensions[1].height = 35
 
     summary_widths = [
-        25, 45, 15, 18, 16, 19, 20, 25, 15
+        12,
+        25,
+        22,
+        45,
+        12,
+        18,
+        16,
+        19,
+        20,
+        25,
+        12,
+        18
     ]
 
     for index, width in enumerate(
@@ -939,6 +1158,7 @@ def write_excel(all_rows, accounts):
         for cell in row:
 
             cell.font = BODY_FONT
+
             cell.border = THIN_BORDER
 
             cell.alignment = Alignment(
@@ -946,8 +1166,22 @@ def write_excel(all_rows, accounts):
                 wrap_text=True
             )
 
+        status_cell = row[11]
+
+        if status_cell.value == "EMPTY OU":
+
+            status_cell.fill = WARNING_FILL
+
+        elif status_cell.value == "CHECK ERRORS":
+
+            status_cell.fill = ERROR_FILL
+
+        elif status_cell.value == "COMPLETE":
+
+            status_cell.fill = SUCCESS_FILL
+
     # ------------------------------------------------------
-    # Workbook metadata
+    # Workbook metadata.
     # ------------------------------------------------------
 
     wb.properties.title = (
@@ -955,15 +1189,28 @@ def write_excel(all_rows, accounts):
     )
 
     wb.properties.subject = (
-        "S3 Gateway and Interface Endpoint Inventory"
+        "All OU S3 Gateway and Interface Endpoint Inventory"
     )
 
-    wb.properties.creator = "AWS Inventory Automation"
+    wb.properties.creator = (
+        "AWS Inventory Automation"
+    )
 
     wb.save(OUTPUT_FILE)
 
+    print()
     print(
         f"[EXCEL] Workbook saved: {OUTPUT_FILE}"
+    )
+
+    print(
+        f"[EXCEL] Total worksheets: "
+        f"{len(ou_registry) + 1}"
+    )
+
+    print(
+        f"[EXCEL] OU/root worksheets: "
+        f"{len(ou_registry)}"
     )
 
 
@@ -975,105 +1222,186 @@ def main():
 
     start_time = datetime.now()
 
-    # ----------------------------------------------
-    # Discover organization
-    # ----------------------------------------------
+    # ------------------------------------------------------
+    # Discover entire organization.
+    # ------------------------------------------------------
 
-    accounts = discover_organization()
+    accounts, ou_registry = discover_organization()
 
-    if not accounts:
+    if not ou_registry:
 
-        print("[WARNING] No active accounts discovered.")
+        print(
+            "[WARNING] No OUs or roots discovered."
+        )
+
         return
 
-    # ----------------------------------------------
-    # Process accounts concurrently
-    # ----------------------------------------------
-
-    print()
-    print(
-        f"[SCAN] Starting inventory using "
-        f"{MAX_WORKERS} workers..."
-    )
+    # ------------------------------------------------------
+    # Process accounts concurrently.
+    # ------------------------------------------------------
 
     all_rows = []
 
-    with ThreadPoolExecutor(
-        max_workers=MAX_WORKERS
-    ) as executor:
+    if accounts:
 
-        futures = {
-            executor.submit(
-                process_account,
-                account
-            ): account
-            for account in accounts
-        }
+        print()
+        print(
+            f"[SCAN] Starting inventory using "
+            f"{MAX_WORKERS} workers..."
+        )
 
-        completed = 0
+        with ThreadPoolExecutor(
+            max_workers=MAX_WORKERS
+        ) as executor:
 
-        for future in as_completed(futures):
+            futures = {
+                executor.submit(
+                    process_account,
+                    account
+                ): account
+                for account in accounts
+            }
 
-            account = futures[future]
+            completed = 0
 
-            completed += 1
+            for future in as_completed(futures):
 
-            try:
+                account = futures[future]
 
-                results = future.result()
+                completed += 1
 
-                all_rows.extend(results)
+                try:
 
-            except Exception as exc:
+                    results = future.result()
 
-                increment_counter("errors")
+                    all_rows.extend(results)
 
-                print(
-                    f"[ERROR] {account['account_id']}: {exc}"
-                )
+                except Exception as exc:
 
-            if completed % 10 == 0 or completed == len(accounts):
+                    increment_counter("errors")
 
-                print(
-                    f"[PROGRESS] "
-                    f"{completed}/{len(accounts)} accounts "
-                    f"completed"
-                )
+                    print(
+                        f"[ERROR] "
+                        f"{account['account_id']}: {exc}"
+                    )
 
-    # ----------------------------------------------
-    # Generate Excel workbook
-    # ----------------------------------------------
+                if (
+                    completed % 10 == 0
+                    or completed == len(accounts)
+                ):
+
+                    print(
+                        f"[PROGRESS] "
+                        f"{completed}/{len(accounts)} "
+                        f"accounts completed"
+                    )
+
+    else:
+
+        print(
+            "[SCAN] No active accounts found. "
+            "Generating OU worksheets anyway."
+        )
+
+    # ------------------------------------------------------
+    # Generate Excel workbook.
+    # ------------------------------------------------------
 
     write_excel(
         all_rows,
-        accounts
+        accounts,
+        ou_registry
     )
 
-    # ----------------------------------------------
-    # Final statistics
-    # ----------------------------------------------
+    # ------------------------------------------------------
+    # Final statistics.
+    # ------------------------------------------------------
 
     elapsed = datetime.now() - start_time
+
+    total_ous = sum(
+        1
+        for item in ou_registry.values()
+        if item["type"] == "OU"
+    )
+
+    total_roots = sum(
+        1
+        for item in ou_registry.values()
+        if item["type"] == "ROOT"
+    )
+
+    empty_ous = sum(
+        1
+        for ou_id, item in ou_registry.items()
+        if item["type"] == "OU"
+        and not any(
+            account["ou_id"] == ou_id
+            for account in accounts
+        )
+    )
 
     print()
     print("=" * 70)
     print("INVENTORY COMPLETE")
     print("=" * 70)
 
-    print(f"Accounts Discovered : {stats['accounts_discovered']}")
-    print(f"Accounts Processed  : {stats['accounts_processed']}")
-    print(f"Account Failures    : {stats['accounts_failed']}")
-    print(f"Regions Checked     : {stats['regions_checked']}")
-    print(f"Total S3 Endpoints  : {stats['endpoints_found']}")
-    print(f"Gateway Endpoints   : {stats['gateway_endpoints']}")
-    print(f"Interface Endpoints : {stats['interface_endpoints']}")
-    print(f"Errors              : {stats['errors']}")
+    print(f"Organization Roots : {total_roots}")
+    print(f"Total OUs          : {total_ous}")
+    print(f"Empty OUs          : {empty_ous}")
+    print(f"Total Worksheets   : {total_ous + total_roots + 1}")
+
+    print("-" * 70)
+
+    print(
+        f"Accounts Discovered : "
+        f"{stats['accounts_discovered']}"
+    )
+
+    print(
+        f"Accounts Processed  : "
+        f"{stats['accounts_processed']}"
+    )
+
+    print(
+        f"Account Failures    : "
+        f"{stats['accounts_failed']}"
+    )
+
+    print(
+        f"Regions Checked     : "
+        f"{stats['regions_checked']}"
+    )
+
+    print(
+        f"Total S3 Endpoints  : "
+        f"{stats['endpoints_found']}"
+    )
+
+    print(
+        f"Gateway Endpoints   : "
+        f"{stats['gateway_endpoints']}"
+    )
+
+    print(
+        f"Interface Endpoints : "
+        f"{stats['interface_endpoints']}"
+    )
+
+    print(
+        f"Errors              : "
+        f"{stats['errors']}"
+    )
+
+    print("-" * 70)
 
     print(f"Elapsed Time        : {elapsed}")
+
     print(f"Excel Output        : {OUTPUT_FILE}")
 
     print("=" * 70)
 
 
 if __name__ == "__main__":
+
     main()
