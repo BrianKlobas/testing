@@ -1,31 +1,24 @@
-
 #!/usr/bin/env python3
 
 """
 AWS Organization - S3 VPC Endpoint Inventory
 
 Features:
-    - Discovers all AWS Organization roots and OUs.
-    - Recursively discovers every nested OU.
-    - Maintains an independent OU registry.
-    - Creates one Excel worksheet for EVERY OU.
-    - Includes empty OUs with no accounts.
-    - Includes accounts directly under the Organization Root.
+    - Discovers all AWS Organization roots and OUs (recursively).
     - Scans S3 VPC endpoints across configured regions.
     - Identifies Gateway and Interface endpoints.
-    - Retrieves endpoint policies.
+    - Retrieves endpoint policies and flags wildcard (full access) policies.
+    - Checks each account for a Route 53 Resolver FORWARD rule for
+      s3.us-east-1.amazonaws.com (owned by the account or shared with it).
     - Uses 50 concurrent account workers.
     - Uses default AWS credentials/profile.
     - Assumes OrganizationAccountAccessRole in member accounts.
 
-Excel:
-    - Summary worksheet.
-    - One worksheet per OU.
-    - One worksheet per Organization Root.
-    - Explicitly identifies empty OUs.
-    - One row per account/region/endpoint.
-    - Includes regions without S3 endpoints.
-    - Includes account and region errors.
+Excel output (2 worksheets):
+    - Summary   : headline counts (incl. wildcard-policy VPCEs and the
+                  number of distinct accounts that contain them).
+    - Inventory : one row per account/region/endpoint, including regions
+                  without S3 endpoints and account/region errors.
 
 Requirements:
     pip install boto3 openpyxl
@@ -34,14 +27,12 @@ Requirements:
 import boto3
 import json
 import os
-import re
 import threading
 
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from botocore.config import Config
-from botocore.exceptions import ClientError, BotoCoreError
 
 from openpyxl import Workbook
 from openpyxl.styles import (
@@ -67,6 +58,11 @@ REGIONS = [
     "ap-southeast-1",
     "us-west-2",
 ]
+
+# Route 53 Resolver forwarding rule we are looking for.
+# Presence in ANY configured region (owned or shared with the account)
+# marks every row for that account.
+TARGET_R53_DOMAIN = "s3.us-east-1.amazonaws.com"
 
 MAX_WORKERS = 50
 
@@ -96,54 +92,27 @@ AWS_CONFIG = Config(
 # EXCEL STYLING
 # ==========================================================
 
-HEADER_FILL = PatternFill(
-    "solid",
-    fgColor="1F4E78"
-)
+HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
 
-HEADER_FONT = Font(
-    name="Calibri",
-    size=10,
-    bold=True,
-    color="FFFFFF"
-)
+HEADER_FONT = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
 
-SUBHEADER_FILL = PatternFill(
-    "solid",
-    fgColor="D9EAF7"
-)
+SUBHEADER_FILL = PatternFill("solid", fgColor="D9EAF7")
 
-SUCCESS_FILL = PatternFill(
-    "solid",
-    fgColor="E2F0D9"
-)
+SUCCESS_FILL = PatternFill("solid", fgColor="E2F0D9")
 
-WARNING_FILL = PatternFill(
-    "solid",
-    fgColor="FFF2CC"
-)
+WARNING_FILL = PatternFill("solid", fgColor="FFF2CC")
 
-ERROR_FILL = PatternFill(
-    "solid",
-    fgColor="FCE4D6"
-)
+ERROR_FILL = PatternFill("solid", fgColor="FCE4D6")
 
 THIN_BORDER = Border(
-    bottom=Side(
-        style="thin",
-        color="D9E1F2"
-    )
+    bottom=Side(style="thin", color="D9E1F2")
 )
 
-BODY_FONT = Font(
-    name="Calibri",
-    size=10
-)
+BODY_FONT = Font(name="Calibri", size=10)
 
-POLICY_FONT = Font(
-    name="Consolas",
-    size=9
-)
+BOLD_FONT = Font(name="Calibri", size=10, bold=True)
+
+POLICY_FONT = Font(name="Consolas", size=9)
 
 
 # ==========================================================
@@ -171,29 +140,33 @@ def increment_counter(name, amount=1):
 
 
 # ==========================================================
-# BASE AWS SESSION
+# BASE AWS SESSION (initialised in main)
 # ==========================================================
 
-BASE_SESSION = boto3.Session()
+BASE_SESSION = None
+CALLER_ACCOUNT_ID = None
 
-BASE_STS = BASE_SESSION.client(
-    "sts",
-    config=AWS_CONFIG
-)
 
-BASE_IDENTITY = BASE_STS.get_caller_identity()
+def init_aws():
 
-CALLER_ACCOUNT_ID = BASE_IDENTITY["Account"]
+    global BASE_SESSION, CALLER_ACCOUNT_ID
 
-print("=" * 70)
-print("AWS S3 VPC ENDPOINT INVENTORY")
-print("=" * 70)
+    BASE_SESSION = boto3.Session()
 
-print(f"Caller Account : {CALLER_ACCOUNT_ID}")
-print(f"Profile        : {PROFILE_NAME}")
-print(f"Regions        : {', '.join(REGIONS)}")
-print(f"Workers        : {MAX_WORKERS}")
-print()
+    sts = BASE_SESSION.client("sts", config=AWS_CONFIG)
+
+    CALLER_ACCOUNT_ID = sts.get_caller_identity()["Account"]
+
+    print("=" * 70)
+    print("AWS S3 VPC ENDPOINT INVENTORY")
+    print("=" * 70)
+
+    print(f"Caller Account : {CALLER_ACCOUNT_ID}")
+    print(f"Profile        : {PROFILE_NAME}")
+    print(f"Regions        : {', '.join(REGIONS)}")
+    print(f"R53 Rule Domain: {TARGET_R53_DOMAIN}")
+    print(f"Workers        : {MAX_WORKERS}")
+    print()
 
 
 # ==========================================================
@@ -208,9 +181,7 @@ def get_all_pages(client, operation, result_key, **kwargs):
 
     for page in paginator.paginate(**kwargs):
 
-        results.extend(
-            page.get(result_key, [])
-        )
+        results.extend(page.get(result_key, []))
 
     return results
 
@@ -223,55 +194,25 @@ def discover_organization():
 
     print("[ORG] Connecting to AWS Organizations...")
 
-    org = BASE_SESSION.client(
-        "organizations",
-        config=AWS_CONFIG
-    )
+    org = BASE_SESSION.client("organizations", config=AWS_CONFIG)
 
-    roots = get_all_pages(
-        org,
-        "list_roots",
-        "Roots"
-    )
+    roots = get_all_pages(org, "list_roots", "Roots")
 
     if not roots:
-        raise RuntimeError(
-            "No AWS Organization root found."
-        )
+        raise RuntimeError("No AWS Organization root found.")
 
     organization_data = []
 
-    # Independent registry of all OUs and roots.
-    # This is NOT dependent on account discovery.
     ou_registry = {}
 
-    def walk_parent(
-        parent_id,
-        parent_path,
-        parent_name,
-        parent_type
-    ):
-
-        # --------------------------------------------------
-        # Register OU/root immediately.
-        # Even empty OUs are preserved.
-        # --------------------------------------------------
+    def walk_parent(parent_id, parent_path, parent_name, parent_type):
 
         ou_registry[parent_id] = {
             "ou_id": parent_id,
             "ou_name": parent_name,
             "ou_path": " / ".join(parent_path),
-            "parent_id": (
-                parent_path[-2]
-                if len(parent_path) > 1
-                else ""
-            ),
             "type": parent_type
         }
-
-        # --------------------------------------------------
-        # Discover accounts directly under this parent.
-        # --------------------------------------------------
 
         accounts = get_all_pages(
             org,
@@ -295,10 +236,6 @@ def discover_organization():
                 "ou_path": " / ".join(parent_path),
             })
 
-        # --------------------------------------------------
-        # Discover child OUs recursively.
-        # --------------------------------------------------
-
         child_ous = get_all_pages(
             org,
             "list_organizational_units_for_parent",
@@ -308,82 +245,26 @@ def discover_organization():
 
         for child in child_ous:
 
-            child_id = child["Id"]
-            child_name = child["Name"]
+            child_path = parent_path + [child["Name"]]
 
-            child_path = parent_path + [child_name]
+            print(f"[ORG] Discovered OU: {' / '.join(child_path)}")
 
-            print(
-                f"[ORG] Discovered OU: "
-                f"{' / '.join(child_path)}"
-            )
-
-            walk_parent(
-                child_id,
-                child_path,
-                child_name,
-                "OU"
-            )
-
-    # ------------------------------------------------------
-    # Start at every organization root.
-    # ------------------------------------------------------
+            walk_parent(child["Id"], child_path, child["Name"], "OU")
 
     for root in roots:
 
-        root_id = root["Id"]
-        root_name = root["Name"]
+        print(f"[ORG] Discovered Root: {root['Name']}")
 
-        root_path = [
-            root_name
-        ]
+        walk_parent(root["Id"], [root["Name"]], root["Name"], "ROOT")
 
-        print(
-            f"[ORG] Discovered Root: {root_name}"
-        )
-
-        walk_parent(
-            root_id,
-            root_path,
-            root_name,
-            "ROOT"
-        )
-
-    increment_counter(
-        "accounts_discovered",
-        len(organization_data)
-    )
-
-    empty_ous = [
-        ou
-        for ou_id, ou in ou_registry.items()
-        if ou["type"] == "OU"
-        and not any(
-            account["ou_id"] == ou_id
-            for account in organization_data
-        )
-    ]
+    increment_counter("accounts_discovered", len(organization_data))
 
     print()
-    print(
-        f"[ORG] Total roots/OUs discovered: "
-        f"{len(ou_registry)}"
-    )
-
     print(
         f"[ORG] Total OUs discovered: "
         f"{sum(1 for x in ou_registry.values() if x['type'] == 'OU')}"
     )
-
-    print(
-        f"[ORG] Empty OUs discovered: "
-        f"{len(empty_ous)}"
-    )
-
-    print(
-        f"[ORG] Active accounts discovered: "
-        f"{len(organization_data)}"
-    )
+    print(f"[ORG] Active accounts discovered: {len(organization_data)}")
 
     return organization_data, ou_registry
 
@@ -397,14 +278,9 @@ def get_account_session(account_id):
     if account_id == CALLER_ACCOUNT_ID:
         return BASE_SESSION
 
-    role_arn = (
-        f"arn:aws:iam::{account_id}:role/{ROLE_NAME}"
-    )
+    role_arn = f"arn:aws:iam::{account_id}:role/{ROLE_NAME}"
 
-    sts = BASE_SESSION.client(
-        "sts",
-        config=AWS_CONFIG
-    )
+    sts = BASE_SESSION.client("sts", config=AWS_CONFIG)
 
     response = sts.assume_role(
         RoleArn=role_arn,
@@ -422,48 +298,199 @@ def get_account_session(account_id):
 
 
 # ==========================================================
-# POLICY FORMATTING
+# POLICY FORMATTING / WILDCARD DETECTION
 # ==========================================================
+
+def parse_policy(policy_document):
+
+    if not policy_document:
+        return None
+
+    try:
+
+        if isinstance(policy_document, str):
+            return json.loads(policy_document)
+
+        return policy_document
+
+    except (ValueError, TypeError):
+        return None
+
 
 def format_policy(policy_document):
 
     if not policy_document:
         return "No policy document returned"
 
-    try:
+    parsed = parse_policy(policy_document)
 
-        if isinstance(policy_document, str):
-
-            parsed = json.loads(policy_document)
-
-        else:
-
-            parsed = policy_document
-
-        return json.dumps(
-            parsed,
-            indent=2,
-            sort_keys=True
-        )
-
-    except (ValueError, TypeError):
-
+    if parsed is None:
         return str(policy_document)
+
+    return json.dumps(parsed, indent=2, sort_keys=True)
+
+
+def _as_list(value):
+
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return value
+
+    return [value]
+
+
+def is_wildcard_policy(policy_document):
+    """
+    True when the policy contains an unconditional Allow statement that
+    grants EVERYTHING to EVERYONE, i.e. the AWS default full-access policy:
+
+        Effect    = Allow
+        Principal = "*" (or {"AWS": "*"})
+        Action    = "*" or "s3:*"
+        Resource  = "*"
+
+    Statements that carry a Condition (e.g. aws:PrincipalOrgID) are NOT
+    treated as wildcard because the condition narrows them.
+
+    Adjust this function if your definition of "wildcard" differs.
+    """
+
+    parsed = parse_policy(policy_document)
+
+    if not isinstance(parsed, dict):
+        return False
+
+    for statement in _as_list(parsed.get("Statement")):
+
+        if not isinstance(statement, dict):
+            continue
+
+        if statement.get("Effect") != "Allow":
+            continue
+
+        if statement.get("Condition"):
+            continue
+
+        principal = statement.get("Principal")
+
+        if isinstance(principal, dict):
+            principal = principal.get("AWS")
+
+        if "*" not in _as_list(principal):
+            continue
+
+        actions = [str(a).lower() for a in _as_list(statement.get("Action"))]
+
+        if not ({"*", "s3:*"} & set(actions)):
+            continue
+
+        if "*" not in _as_list(statement.get("Resource")):
+            continue
+
+        return True
+
+    return False
+
+
+# ==========================================================
+# ROUTE 53 RESOLVER FORWARD RULE CHECK
+# ==========================================================
+
+def check_r53_forward_rule(session):
+    """
+    Look for a Resolver FORWARD rule on TARGET_R53_DOMAIN in any configured
+    region. list_resolver_rules returns rules owned by the account AND rules
+    shared with it (ShareStatus = SHARED_WITH_ME).
+
+    Returns (status, details) where status is YES / NO / ERROR.
+    """
+
+    target = TARGET_R53_DOMAIN.rstrip(".").lower()
+
+    found = []
+    errors = []
+
+    for region in REGIONS:
+
+        try:
+
+            resolver = session.client(
+                "route53resolver",
+                region_name=region,
+                config=AWS_CONFIG
+            )
+
+            rules = get_all_pages(
+                resolver,
+                "list_resolver_rules",
+                "ResolverRules"
+            )
+
+            for rule in rules:
+
+                domain = rule.get("DomainName", "").rstrip(".").lower()
+
+                if domain != target:
+                    continue
+
+                if rule.get("RuleType") != "FORWARD":
+                    continue
+
+                share = rule.get("ShareStatus", "NOT_SHARED")
+
+                found.append(
+                    f"{region}: {rule.get('Id', '')} "
+                    f"({share}, owner {rule.get('OwnerId', '')})"
+                )
+
+        except Exception as exc:
+
+            errors.append(f"{region}: {exc}")
+
+    if found:
+        return "YES", "; ".join(found)
+
+    if errors:
+        return "ERROR", "Could not fully check - " + "; ".join(errors)
+
+    return "NO", ""
 
 
 # ==========================================================
 # S3 VPC ENDPOINT DISCOVERY
 # ==========================================================
 
-def inspect_region(
-    session,
-    account,
-    region
-):
+def blank_row(account, region, present, service_name="", error=""):
+
+    return {
+        **account,
+        "region": region,
+        "endpoint_present": present,
+        "endpoint_id": "",
+        "endpoint_type": "",
+        "endpoint_state": "",
+        "vpc_id": "",
+        "service_name": service_name,
+        "private_dns_enabled": "",
+        "subnet_ids": "",
+        "route_table_ids": "",
+        "wildcard_policy": "",
+        "policy": "",
+        "r53_rule_exists": "",
+        "r53_rule_details": "",
+        "error": error
+    }
+
+
+def inspect_region(session, account, region):
 
     rows = []
 
     increment_counter("regions_checked")
+
+    service_name = f"com.amazonaws.{region}.s3"
 
     try:
 
@@ -473,105 +500,53 @@ def inspect_region(
             config=AWS_CONFIG
         )
 
-        service_name = (
-            f"com.amazonaws.{region}.s3"
-        )
-
         endpoints = get_all_pages(
             ec2,
             "describe_vpc_endpoints",
             "VpcEndpoints",
             Filters=[
-                {
-                    "Name": "service-name",
-                    "Values": [service_name]
-                }
+                {"Name": "service-name", "Values": [service_name]}
             ]
         )
 
-        # --------------------------------------------------
-        # No endpoint found.
-        # Still create a row for this account/region.
-        # --------------------------------------------------
-
         if not endpoints:
 
-            rows.append({
-                **account,
-                "region": region,
-                "endpoint_present": "NO",
-                "endpoint_id": "",
-                "endpoint_type": "",
-                "endpoint_state": "",
-                "vpc_id": "",
-                "service_name": service_name,
-                "private_dns_enabled": "",
-                "subnet_ids": "",
-                "route_table_ids": "",
-                "policy": "",
-                "error": ""
-            })
+            rows.append(blank_row(account, region, "NO", service_name))
 
             return rows
 
-        # --------------------------------------------------
-        # One row per S3 endpoint.
-        # --------------------------------------------------
-
         for endpoint in endpoints:
 
-            endpoint_type = endpoint.get(
-                "VpcEndpointType",
-                "UNKNOWN"
-            )
+            endpoint_type = endpoint.get("VpcEndpointType", "UNKNOWN")
 
             increment_counter("endpoints_found")
 
             if endpoint_type == "Gateway":
-
-                increment_counter(
-                    "gateway_endpoints"
-                )
+                increment_counter("gateway_endpoints")
 
             elif endpoint_type == "Interface":
+                increment_counter("interface_endpoints")
 
-                increment_counter(
-                    "interface_endpoints"
-                )
+            policy_document = endpoint.get("PolicyDocument")
 
-            policy = format_policy(
-                endpoint.get("PolicyDocument")
-            )
+            row = blank_row(account, region, "YES")
 
-            rows.append({
-                **account,
-                "region": region,
-                "endpoint_present": "YES",
-                "endpoint_id": endpoint.get(
-                    "VpcEndpointId", ""
-                ),
+            row.update({
+                "endpoint_id": endpoint.get("VpcEndpointId", ""),
                 "endpoint_type": endpoint_type,
-                "endpoint_state": endpoint.get(
-                    "State", ""
+                "endpoint_state": endpoint.get("State", ""),
+                "vpc_id": endpoint.get("VpcId", ""),
+                "service_name": endpoint.get("ServiceName", ""),
+                "private_dns_enabled": endpoint.get("PrivateDnsEnabled", ""),
+                "subnet_ids": ", ".join(endpoint.get("SubnetIds", [])),
+                "route_table_ids": ", ".join(endpoint.get("RouteTableIds", [])),
+                "wildcard_policy": (
+                    "YES" if is_wildcard_policy(policy_document) else "NO"
                 ),
-                "vpc_id": endpoint.get(
-                    "VpcId", ""
-                ),
-                "service_name": endpoint.get(
-                    "ServiceName", ""
-                ),
-                "private_dns_enabled": endpoint.get(
-                    "PrivateDnsEnabled", ""
-                ),
-                "subnet_ids": ", ".join(
-                    endpoint.get("SubnetIds", [])
-                ),
-                "route_table_ids": ", ".join(
-                    endpoint.get("RouteTableIds", [])
-                ),
-                "policy": policy,
-                "error": ""
+                "policy": format_policy(policy_document),
             })
+
+            rows.append(row)
 
         return rows
 
@@ -579,23 +554,9 @@ def inspect_region(
 
         increment_counter("errors")
 
-        rows.append({
-            **account,
-            "region": region,
-            "endpoint_present": "ERROR",
-            "endpoint_id": "",
-            "endpoint_type": "",
-            "endpoint_state": "",
-            "vpc_id": "",
-            "service_name": (
-                f"com.amazonaws.{region}.s3"
-            ),
-            "private_dns_enabled": "",
-            "subnet_ids": "",
-            "route_table_ids": "",
-            "policy": "",
-            "error": str(exc)
-        })
+        rows.append(
+            blank_row(account, region, "ERROR", service_name, str(exc))
+        )
 
         return rows
 
@@ -615,57 +576,50 @@ def process_account(account):
 
     all_rows = []
 
+    r53_status = "ERROR"
+    r53_details = ""
+
     try:
 
-        session = get_account_session(
-            account_id
-        )
+        session = get_account_session(account_id)
 
         for region in REGIONS:
 
-            rows = inspect_region(
-                session,
-                account,
-                region
-            )
+            all_rows.extend(inspect_region(session, account, region))
 
-            all_rows.extend(rows)
+        # Account-level check (any region), applied to every row below.
+        r53_status, r53_details = check_r53_forward_rule(session)
 
-        increment_counter(
-            "accounts_processed"
-        )
+        if r53_status == "ERROR":
+            increment_counter("errors")
+
+        increment_counter("accounts_processed")
 
     except Exception as exc:
 
-        increment_counter(
-            "accounts_failed"
-        )
+        increment_counter("accounts_failed")
 
         increment_counter("errors")
 
-        print(
-            f"[ERROR] Account {account_id}: {exc}"
-        )
+        print(f"[ERROR] Account {account_id}: {exc}")
 
-        # Preserve failed accounts in Excel.
+        r53_status = "ERROR"
+        r53_details = "Account access failed"
 
-        for region in REGIONS:
+        all_rows = [
+            blank_row(
+                account,
+                region,
+                "ERROR",
+                error=f"Account access failed: {exc}"
+            )
+            for region in REGIONS
+        ]
 
-            all_rows.append({
-                **account,
-                "region": region,
-                "endpoint_present": "ERROR",
-                "endpoint_id": "",
-                "endpoint_type": "",
-                "endpoint_state": "",
-                "vpc_id": "",
-                "service_name": "",
-                "private_dns_enabled": "",
-                "subnet_ids": "",
-                "route_table_ids": "",
-                "policy": "",
-                "error": f"Account access failed: {exc}"
-            })
+    for row in all_rows:
+
+        row["r53_rule_exists"] = r53_status
+        row["r53_rule_details"] = r53_details
 
     return all_rows
 
@@ -674,215 +628,190 @@ def process_account(account):
 # EXCEL CONFIGURATION
 # ==========================================================
 
-COLUMNS = [
-    "OU Name",
-    "OU Path",
-    "Account Name",
-    "Account ID",
-    "Account Email",
-    "Account State",
-    "Region",
-    "S3 Endpoint Present",
-    "VPC Endpoint ID",
-    "Endpoint Type",
-    "Endpoint State",
-    "VPC ID",
-    "Service Name",
-    "Private DNS Enabled",
-    "Subnet IDs",
-    "Route Table IDs",
-    "Endpoint Policy",
-    "Error"
+# (header, row key, width)
+FIELDS = [
+    ("OU Name", "ou_name", 24),
+    ("OU Path", "ou_path", 42),
+    ("Account Name", "account_name", 30),
+    ("Account ID", "account_id", 18),
+    ("Account Email", "email", 32),
+    ("Account State", "account_state", 15),
+    ("Region", "region", 18),
+    (f"R53 Forward Rule ({TARGET_R53_DOMAIN})", "r53_rule_exists", 30),
+    ("R53 Rule Details", "r53_rule_details", 45),
+    ("S3 Endpoint Present", "endpoint_present", 20),
+    ("VPC Endpoint ID", "endpoint_id", 25),
+    ("Endpoint Type", "endpoint_type", 17),
+    ("Endpoint State", "endpoint_state", 17),
+    ("VPC ID", "vpc_id", 23),
+    ("Service Name", "service_name", 35),
+    ("Private DNS Enabled", "private_dns_enabled", 20),
+    ("Subnet IDs", "subnet_ids", 35),
+    ("Route Table IDs", "route_table_ids", 35),
+    ("Wildcard Policy", "wildcard_policy", 17),
+    ("Endpoint Policy", "policy", 75),
+    ("Error", "error", 55),
 ]
 
+COLUMNS = [f[0] for f in FIELDS]
 
-COLUMN_WIDTHS = {
-    "OU Name": 24,
-    "OU Path": 42,
-    "Account Name": 30,
-    "Account ID": 18,
-    "Account Email": 32,
-    "Account State": 15,
-    "Region": 18,
-    "S3 Endpoint Present": 20,
-    "VPC Endpoint ID": 25,
-    "Endpoint Type": 17,
-    "Endpoint State": 17,
-    "VPC ID": 23,
-    "Service Name": 35,
-    "Private DNS Enabled": 20,
-    "Subnet IDs": 35,
-    "Route Table IDs": 35,
-    "Endpoint Policy": 75,
-    "Error": 55
-}
+R53_COL = COLUMNS.index(FIELDS[7][0])
 
 
 # ==========================================================
 # EXCEL WORKSHEET HELPERS
 # ==========================================================
 
-def safe_sheet_name(name, used_names):
-
-    name = re.sub(
-        r'[\\/*?:\[\]]',
-        "_",
-        name
-    )
-
-    name = name.strip("'") or "OU"
-
-    base = name[:31]
-
-    candidate = base
-
-    counter = 1
-
-    while candidate.lower() in used_names:
-
-        suffix = f"_{counter}"
-
-        candidate = (
-            base[:31 - len(suffix)]
-            + suffix
-        )
-
-        counter += 1
-
-    used_names.add(
-        candidate.lower()
-    )
-
-    return candidate
-
-
-def style_worksheet(ws):
-
-    ws.freeze_panes = "A2"
-
-    ws.sheet_view.showGridLines = False
-
-    ws.auto_filter.ref = ws.dimensions
+def style_header_row(ws, height=32):
 
     for cell in ws[1]:
 
         cell.fill = HEADER_FILL
-
         cell.font = HEADER_FONT
-
         cell.alignment = Alignment(
             horizontal="center",
             vertical="center",
             wrap_text=True
         )
 
-    ws.row_dimensions[1].height = 32
+    ws.row_dimensions[1].height = height
 
-    for column_index, header in enumerate(
-        COLUMNS,
-        start=1
-    ):
 
-        column_letter = get_column_letter(
-            column_index
-        )
+def style_inventory(ws):
 
-        ws.column_dimensions[
-            column_letter
-        ].width = COLUMN_WIDTHS.get(
-            header,
-            20
-        )
+    ws.freeze_panes = "A2"
+    ws.sheet_view.showGridLines = False
+    ws.auto_filter.ref = ws.dimensions
+
+    style_header_row(ws)
+
+    for index, (_, _, width) in enumerate(FIELDS, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+
+    idx_present = COLUMNS.index("S3 Endpoint Present")
+    idx_type = COLUMNS.index("Endpoint Type")
+    idx_wild = COLUMNS.index("Wildcard Policy")
+    idx_policy = COLUMNS.index("Endpoint Policy")
+    idx_error = COLUMNS.index("Error")
 
     for row in ws.iter_rows(min_row=2):
 
         for cell in row:
 
             cell.font = BODY_FONT
-
             cell.border = THIN_BORDER
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
 
-            cell.alignment = Alignment(
-                vertical="top",
-                wrap_text=True
-            )
+        row[idx_policy].font = POLICY_FONT
 
-        policy_cell = row[
-            COLUMNS.index("Endpoint Policy")
-        ]
+        present = row[idx_present]
 
-        policy_cell.font = POLICY_FONT
+        if present.value == "YES":
+            present.fill = SUCCESS_FILL
+        elif present.value == "NO":
+            present.fill = WARNING_FILL
+        elif present.value == "ERROR":
+            present.fill = ERROR_FILL
 
-        status_cell = row[
-            COLUMNS.index("S3 Endpoint Present")
-        ]
+        if row[idx_type].value == "Gateway":
+            row[idx_type].fill = SUCCESS_FILL
+        elif row[idx_type].value == "Interface":
+            row[idx_type].fill = SUBHEADER_FILL
 
-        if status_cell.value == "YES":
+        if row[idx_wild].value == "YES":
+            row[idx_wild].fill = ERROR_FILL
+        elif row[idx_wild].value == "NO":
+            row[idx_wild].fill = SUCCESS_FILL
 
-            status_cell.fill = SUCCESS_FILL
+        r53 = row[R53_COL]
 
-        elif status_cell.value == "NO":
+        if r53.value == "YES":
+            r53.fill = SUCCESS_FILL
+        elif r53.value == "NO":
+            r53.fill = WARNING_FILL
+        elif r53.value == "ERROR":
+            r53.fill = ERROR_FILL
 
-            status_cell.fill = WARNING_FILL
+        if row[idx_policy].value:
+            ws.row_dimensions[row[0].row].height = 100
 
-        elif status_cell.value == "ERROR":
-
-            status_cell.fill = ERROR_FILL
-
-        type_cell = row[
-            COLUMNS.index("Endpoint Type")
-        ]
-
-        if type_cell.value == "Gateway":
-
-            type_cell.fill = SUCCESS_FILL
-
-        elif type_cell.value == "Interface":
-
-            type_cell.fill = SUBHEADER_FILL
-
-        if policy_cell.value:
-
-            ws.row_dimensions[
-                policy_cell.row
-            ].height = 100
-
-        error_cell = row[
-            COLUMNS.index("Error")
-        ]
-
-        if error_cell.value:
-
-            ws.row_dimensions[
-                error_cell.row
-            ].height = 45
+        elif row[idx_error].value:
+            ws.row_dimensions[row[0].row].height = 45
 
 
 # ==========================================================
-# EXCEL ROW CREATION
+# SUMMARY CALCULATION
 # ==========================================================
 
-def create_account_row(result):
+def build_summary_metrics(all_rows, accounts):
+
+    endpoints = [r for r in all_rows if r["endpoint_present"] == "YES"]
+
+    wildcard = [r for r in endpoints if r["wildcard_policy"] == "YES"]
+
+    accounts_with_endpoint = {r["account_id"] for r in endpoints}
+
+    accounts_with_wildcard = {r["account_id"] for r in wildcard}
+
+    accounts_with_error = {
+        r["account_id"]
+        for r in all_rows
+        if r["endpoint_present"] == "ERROR"
+    }
+
+    # r53 status is identical on every row of an account.
+    r53_by_account = {}
+
+    for r in all_rows:
+        r53_by_account[r["account_id"]] = r["r53_rule_exists"]
+
+    r53_yes = sum(1 for s in r53_by_account.values() if s == "YES")
+    r53_no = sum(1 for s in r53_by_account.values() if s == "NO")
+    r53_err = sum(1 for s in r53_by_account.values() if s == "ERROR")
+
+    yes_accounts = {a for a, s in r53_by_account.items() if s == "YES"}
 
     return [
-        result["ou_name"],
-        result["ou_path"],
-        result["account_name"],
-        result["account_id"],
-        result["email"],
-        result["account_state"],
-        result["region"],
-        result["endpoint_present"],
-        result["endpoint_id"],
-        result["endpoint_type"],
-        result["endpoint_state"],
-        result["vpc_id"],
-        result["service_name"],
-        result["private_dns_enabled"],
-        result["subnet_ids"],
-        result["route_table_ids"],
-        result["policy"],
-        result["error"]
+        ("SCOPE", None, None),
+        ("Active accounts discovered", len(accounts), ""),
+        ("Accounts scanned without account-level failure",
+         stats["accounts_processed"], ""),
+        ("Accounts that failed (could not assume role)",
+         stats["accounts_failed"], ""),
+        ("Accounts with any account/region error",
+         len(accounts_with_error), ""),
+        ("Regions scanned", len(REGIONS), ", ".join(REGIONS)),
+
+        ("S3 VPC ENDPOINTS", None, None),
+        ("Total S3 VPC endpoints", len(endpoints),
+         "Counted per endpoint, across all regions"),
+        ("Gateway endpoints",
+         sum(1 for r in endpoints if r["endpoint_type"] == "Gateway"), ""),
+        ("Interface endpoints",
+         sum(1 for r in endpoints if r["endpoint_type"] == "Interface"), ""),
+        ("Accounts with at least one S3 VPC endpoint",
+         len(accounts_with_endpoint), ""),
+
+        ("WILDCARD POLICY", None, None),
+        ("VPC endpoints with wildcard policy", len(wildcard),
+         "Allow / Principal * / Action * or s3:* / Resource *, no Condition"),
+        ("Accounts containing a wildcard-policy VPC endpoint",
+         len(accounts_with_wildcard),
+         "Distinct accounts (not endpoint count)"),
+        ("  Wildcard - Gateway endpoints",
+         sum(1 for r in wildcard if r["endpoint_type"] == "Gateway"), ""),
+        ("  Wildcard - Interface endpoints",
+         sum(1 for r in wildcard if r["endpoint_type"] == "Interface"), ""),
+        ("Accounts with S3 endpoints and NO wildcard policy",
+         len(accounts_with_endpoint - accounts_with_wildcard), ""),
+
+        (f"ROUTE 53 FORWARD RULE ({TARGET_R53_DOMAIN})", None, None),
+        ("Accounts WITH the forwarding rule", r53_yes,
+         "Owned by or shared with the account, any scanned region"),
+        ("Accounts WITHOUT the forwarding rule", r53_no, ""),
+        ("Accounts where the check errored", r53_err, ""),
+        ("Accounts with the rule AND a wildcard-policy endpoint",
+         len(yes_accounts & accounts_with_wildcard), ""),
     ]
 
 
@@ -890,328 +819,93 @@ def create_account_row(result):
 # WRITE EXCEL WORKBOOK
 # ==========================================================
 
-def write_excel(
-    all_rows,
-    accounts,
-    ou_registry
-):
+def write_excel(all_rows, accounts):
 
     print()
     print("[EXCEL] Building workbook...")
 
     wb = Workbook()
 
-    summary_ws = wb.active
+    # ------------------------------------------------------
+    # Summary
+    # ------------------------------------------------------
 
+    summary_ws = wb.active
     summary_ws.title = "Summary"
 
-    # ------------------------------------------------------
-    # Group inventory by OU ID.
-    # Registry contains ALL OUs, including empty OUs.
-    # ------------------------------------------------------
+    summary_ws.append(["Metric", "Value", "Notes"])
 
-    grouped_rows = {
-        ou_id: []
-        for ou_id in ou_registry
-    }
+    section_rows = []
 
-    for result in all_rows:
+    for label, value, note in build_summary_metrics(all_rows, accounts):
 
-        ou_id = result["ou_id"]
-
-        grouped_rows.setdefault(
-            ou_id,
-            []
-        ).append(result)
-
-    # ------------------------------------------------------
-    # Summary worksheet headers.
-    # ------------------------------------------------------
-
-    summary_headers = [
-        "Type",
-        "OU Name",
-        "OU ID",
-        "OU Path",
-        "Accounts",
-        "Regions Checked",
-        "S3 Endpoints",
-        "Gateway Endpoints",
-        "Interface Endpoints",
-        "Regions Without Endpoint",
-        "Errors",
-        "OU Status"
-    ]
-
-    summary_ws.append(
-        summary_headers
-    )
-
-    used_names = {
-        "summary"
-    }
-
-    # ------------------------------------------------------
-    # Create one worksheet for EVERY OU and root.
-    # ------------------------------------------------------
-
-    for ou_id, ou_info in ou_registry.items():
-
-        sheet_name = safe_sheet_name(
-            ou_info["ou_path"],
-            used_names
-        )
-
-        ws = wb.create_sheet(
-            sheet_name
-        )
-
-        # Every OU gets headers, even if empty.
-        ws.append(COLUMNS)
-
-        ou_rows = grouped_rows.get(
-            ou_id,
-            []
-        )
-
-        # --------------------------------------------------
-        # Add endpoint inventory rows.
-        # --------------------------------------------------
-
-        for result in ou_rows:
-
-            ws.append(
-                create_account_row(result)
-            )
-
-        # --------------------------------------------------
-        # Explicitly identify empty OUs.
-        # --------------------------------------------------
-
-        ou_accounts = [
-            account
-            for account in accounts
-            if account["ou_id"] == ou_id
-        ]
-
-        if not ou_accounts:
-
-            ws.append([
-                ou_info["ou_name"],
-                ou_info["ou_path"],
-                "NO ACCOUNTS IN THIS OU",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                "",
-                ""
-            ])
-
-            # Highlight the empty OU message.
-            empty_row = ws.max_row
-
-            ws.cell(
-                row=empty_row,
-                column=3
-            ).fill = WARNING_FILL
-
-            ws.cell(
-                row=empty_row,
-                column=3
-            ).font = Font(
-                bold=True,
-                color="9C6500"
-            )
-
-        # --------------------------------------------------
-        # Style OU worksheet.
-        # --------------------------------------------------
-
-        style_worksheet(ws)
-
-        # --------------------------------------------------
-        # Calculate OU-level statistics.
-        # --------------------------------------------------
-
-        ou_endpoints = [
-            row for row in ou_rows
-            if row["endpoint_present"] == "YES"
-        ]
-
-        ou_no_endpoint = [
-            row for row in ou_rows
-            if row["endpoint_present"] == "NO"
-        ]
-
-        ou_errors = [
-            row for row in ou_rows
-            if row["endpoint_present"] == "ERROR"
-        ]
-
-        regions_checked = len(ou_rows)
-
-        if not ou_accounts:
-
-            ou_status = "EMPTY OU"
-
-        elif ou_errors:
-
-            ou_status = "CHECK ERRORS"
-
+        if value is None:
+            summary_ws.append([label, "", ""])
+            section_rows.append(summary_ws.max_row)
         else:
-
-            ou_status = "COMPLETE"
-
-        # --------------------------------------------------
-        # Add OU to organization summary.
-        # --------------------------------------------------
-
-        summary_ws.append([
-            ou_info["type"],
-            ou_info["ou_name"],
-            ou_id,
-            ou_info["ou_path"],
-            len(ou_accounts),
-            regions_checked,
-            len(ou_endpoints),
-            sum(
-                1 for row in ou_endpoints
-                if row["endpoint_type"] == "Gateway"
-            ),
-            sum(
-                1 for row in ou_endpoints
-                if row["endpoint_type"] == "Interface"
-            ),
-            len(ou_no_endpoint),
-            len(ou_errors),
-            ou_status
-        ])
-
-        print(
-            f"[EXCEL] Created worksheet: "
-            f"{sheet_name} "
-            f"({len(ou_accounts)} accounts)"
-        )
-
-    # ------------------------------------------------------
-    # Style summary worksheet.
-    # ------------------------------------------------------
-
-    summary_ws.freeze_panes = "A2"
+            summary_ws.append([label, value, note])
 
     summary_ws.sheet_view.showGridLines = False
+    summary_ws.freeze_panes = "A2"
 
-    summary_ws.auto_filter.ref = (
-        summary_ws.dimensions
-    )
+    style_header_row(summary_ws, height=26)
 
-    for cell in summary_ws[1]:
-
-        cell.fill = HEADER_FILL
-
-        cell.font = HEADER_FONT
-
-        cell.alignment = Alignment(
-            horizontal="center",
-            vertical="center",
-            wrap_text=True
-        )
-
-    summary_ws.row_dimensions[1].height = 35
-
-    summary_widths = [
-        12,
-        25,
-        22,
-        45,
-        12,
-        18,
-        16,
-        19,
-        20,
-        25,
-        12,
-        18
-    ]
-
-    for index, width in enumerate(
-        summary_widths,
-        start=1
-    ):
-
-        summary_ws.column_dimensions[
-            get_column_letter(index)
-        ].width = width
+    summary_ws.column_dimensions["A"].width = 58
+    summary_ws.column_dimensions["B"].width = 14
+    summary_ws.column_dimensions["C"].width = 70
 
     for row in summary_ws.iter_rows(min_row=2):
 
+        is_section = row[0].row in section_rows
+
         for cell in row:
 
-            cell.font = BODY_FONT
-
+            cell.font = BOLD_FONT if is_section else BODY_FONT
             cell.border = THIN_BORDER
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
 
-            cell.alignment = Alignment(
-                vertical="center",
-                wrap_text=True
-            )
+            if is_section:
+                cell.fill = SUBHEADER_FILL
 
-        status_cell = row[11]
-
-        if status_cell.value == "EMPTY OU":
-
-            status_cell.fill = WARNING_FILL
-
-        elif status_cell.value == "CHECK ERRORS":
-
-            status_cell.fill = ERROR_FILL
-
-        elif status_cell.value == "COMPLETE":
-
-            status_cell.fill = SUCCESS_FILL
+        row[1].alignment = Alignment(horizontal="center", vertical="center")
 
     # ------------------------------------------------------
-    # Workbook metadata.
+    # Inventory (single sheet, all accounts/regions/endpoints)
     # ------------------------------------------------------
 
-    wb.properties.title = (
-        "AWS Organization S3 VPC Endpoint Inventory"
+    inv_ws = wb.create_sheet("Inventory")
+
+    inv_ws.append(COLUMNS)
+
+    sorted_rows = sorted(
+        all_rows,
+        key=lambda r: (
+            r["ou_path"],
+            r["account_name"].lower(),
+            r["account_id"],
+            r["region"],
+            r["endpoint_id"]
+        )
     )
 
-    wb.properties.subject = (
-        "All OU S3 Gateway and Interface Endpoint Inventory"
-    )
+    for result in sorted_rows:
 
-    wb.properties.creator = (
-        "AWS Inventory Automation"
-    )
+        inv_ws.append([result[key] for _, key, _ in FIELDS])
+
+    style_inventory(inv_ws)
+
+    # ------------------------------------------------------
+    # Metadata / save
+    # ------------------------------------------------------
+
+    wb.properties.title = "AWS Organization S3 VPC Endpoint Inventory"
+    wb.properties.subject = "S3 VPC Endpoint inventory with wildcard policy and R53 rule check"
+    wb.properties.creator = "AWS Inventory Automation"
 
     wb.save(OUTPUT_FILE)
 
-    print()
-    print(
-        f"[EXCEL] Workbook saved: {OUTPUT_FILE}"
-    )
-
-    print(
-        f"[EXCEL] Total worksheets: "
-        f"{len(ou_registry) + 1}"
-    )
-
-    print(
-        f"[EXCEL] OU/root worksheets: "
-        f"{len(ou_registry)}"
-    )
+    print(f"[EXCEL] Workbook saved: {OUTPUT_FILE}")
+    print(f"[EXCEL] Inventory rows: {len(sorted_rows)}")
 
 
 # ==========================================================
@@ -1222,183 +916,80 @@ def main():
 
     start_time = datetime.now()
 
-    # ------------------------------------------------------
-    # Discover entire organization.
-    # ------------------------------------------------------
+    init_aws()
 
     accounts, ou_registry = discover_organization()
 
-    if not ou_registry:
-
-        print(
-            "[WARNING] No OUs or roots discovered."
-        )
-
+    if not accounts:
+        print("[WARNING] No active accounts discovered.")
         return
-
-    # ------------------------------------------------------
-    # Process accounts concurrently.
-    # ------------------------------------------------------
 
     all_rows = []
 
-    if accounts:
+    print()
+    print(f"[SCAN] Starting inventory using {MAX_WORKERS} workers...")
 
-        print()
-        print(
-            f"[SCAN] Starting inventory using "
-            f"{MAX_WORKERS} workers..."
-        )
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
 
-        with ThreadPoolExecutor(
-            max_workers=MAX_WORKERS
-        ) as executor:
+        futures = {
+            executor.submit(process_account, account): account
+            for account in accounts
+        }
 
-            futures = {
-                executor.submit(
-                    process_account,
-                    account
-                ): account
-                for account in accounts
-            }
+        completed = 0
 
-            completed = 0
+        for future in as_completed(futures):
 
-            for future in as_completed(futures):
+            account = futures[future]
 
-                account = futures[future]
+            completed += 1
 
-                completed += 1
+            try:
 
-                try:
+                all_rows.extend(future.result())
 
-                    results = future.result()
+            except Exception as exc:
 
-                    all_rows.extend(results)
+                increment_counter("errors")
 
-                except Exception as exc:
+                print(f"[ERROR] {account['account_id']}: {exc}")
 
-                    increment_counter("errors")
+            if completed % 10 == 0 or completed == len(accounts):
 
-                    print(
-                        f"[ERROR] "
-                        f"{account['account_id']}: {exc}"
-                    )
+                print(
+                    f"[PROGRESS] {completed}/{len(accounts)} "
+                    f"accounts completed"
+                )
 
-                if (
-                    completed % 10 == 0
-                    or completed == len(accounts)
-                ):
-
-                    print(
-                        f"[PROGRESS] "
-                        f"{completed}/{len(accounts)} "
-                        f"accounts completed"
-                    )
-
-    else:
-
-        print(
-            "[SCAN] No active accounts found. "
-            "Generating OU worksheets anyway."
-        )
-
-    # ------------------------------------------------------
-    # Generate Excel workbook.
-    # ------------------------------------------------------
-
-    write_excel(
-        all_rows,
-        accounts,
-        ou_registry
-    )
-
-    # ------------------------------------------------------
-    # Final statistics.
-    # ------------------------------------------------------
+    write_excel(all_rows, accounts)
 
     elapsed = datetime.now() - start_time
 
-    total_ous = sum(
-        1
-        for item in ou_registry.values()
-        if item["type"] == "OU"
-    )
-
-    total_roots = sum(
-        1
-        for item in ou_registry.values()
-        if item["type"] == "ROOT"
-    )
-
-    empty_ous = sum(
-        1
-        for ou_id, item in ou_registry.items()
-        if item["type"] == "OU"
-        and not any(
-            account["ou_id"] == ou_id
-            for account in accounts
-        )
-    )
+    wildcard_endpoints = [
+        r for r in all_rows
+        if r["endpoint_present"] == "YES" and r["wildcard_policy"] == "YES"
+    ]
 
     print()
     print("=" * 70)
     print("INVENTORY COMPLETE")
     print("=" * 70)
-
-    print(f"Organization Roots : {total_roots}")
-    print(f"Total OUs          : {total_ous}")
-    print(f"Empty OUs          : {empty_ous}")
-    print(f"Total Worksheets   : {total_ous + total_roots + 1}")
-
+    print(f"Accounts Discovered     : {stats['accounts_discovered']}")
+    print(f"Accounts Processed      : {stats['accounts_processed']}")
+    print(f"Account Failures        : {stats['accounts_failed']}")
+    print(f"Regions Checked         : {stats['regions_checked']}")
+    print(f"Total S3 Endpoints      : {stats['endpoints_found']}")
+    print(f"Gateway Endpoints       : {stats['gateway_endpoints']}")
+    print(f"Interface Endpoints     : {stats['interface_endpoints']}")
+    print(f"Wildcard-Policy VPCEs   : {len(wildcard_endpoints)}")
+    print(
+        f"Accounts w/ Wildcard    : "
+        f"{len({r['account_id'] for r in wildcard_endpoints})}"
+    )
+    print(f"Errors                  : {stats['errors']}")
     print("-" * 70)
-
-    print(
-        f"Accounts Discovered : "
-        f"{stats['accounts_discovered']}"
-    )
-
-    print(
-        f"Accounts Processed  : "
-        f"{stats['accounts_processed']}"
-    )
-
-    print(
-        f"Account Failures    : "
-        f"{stats['accounts_failed']}"
-    )
-
-    print(
-        f"Regions Checked     : "
-        f"{stats['regions_checked']}"
-    )
-
-    print(
-        f"Total S3 Endpoints  : "
-        f"{stats['endpoints_found']}"
-    )
-
-    print(
-        f"Gateway Endpoints   : "
-        f"{stats['gateway_endpoints']}"
-    )
-
-    print(
-        f"Interface Endpoints : "
-        f"{stats['interface_endpoints']}"
-    )
-
-    print(
-        f"Errors              : "
-        f"{stats['errors']}"
-    )
-
-    print("-" * 70)
-
-    print(f"Elapsed Time        : {elapsed}")
-
-    print(f"Excel Output        : {OUTPUT_FILE}")
-
+    print(f"Elapsed Time            : {elapsed}")
+    print(f"Excel Output            : {OUTPUT_FILE}")
     print("=" * 70)
 
 
