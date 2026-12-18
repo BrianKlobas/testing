@@ -9,7 +9,8 @@ Features:
     - Identifies Gateway and Interface endpoints.
     - Retrieves endpoint policies and flags wildcard (full access) policies.
     - Checks each account for a Route 53 Resolver FORWARD rule for
-      s3.us-east-1.amazonaws.com (owned by the account or shared with it).
+      s3.us-east-1.amazonaws.com (owned by or shared with the account) that
+      is associated with at least one VPC.
     - Uses 50 concurrent account workers.
     - Uses default AWS credentials/profile.
     - Assumes OrganizationAccountAccessRole in member accounts.
@@ -60,8 +61,8 @@ REGIONS = [
 ]
 
 # Route 53 Resolver forwarding rule we are looking for.
-# Presence in ANY configured region (owned or shared with the account)
-# marks every row for that account.
+# Present AND associated with a VPC in ANY configured region marks every
+# row for that account as YES (shared-but-unassociated = NOT ASSOCIATED).
 TARGET_R53_DOMAIN = "s3.us-east-1.amazonaws.com"
 
 MAX_WORKERS = 50
@@ -401,15 +402,25 @@ def is_wildcard_policy(policy_document):
 def check_r53_forward_rule(session):
     """
     Look for a Resolver FORWARD rule on TARGET_R53_DOMAIN in any configured
-    region. list_resolver_rules returns rules owned by the account AND rules
-    shared with it (ShareStatus = SHARED_WITH_ME).
+    region AND confirm it is associated with at least one VPC in this
+    account (association Status = COMPLETE).
 
-    Returns (status, details) where status is YES / NO / ERROR.
+    list_resolver_rules returns rules owned by the account AND rules shared
+    with it (ShareStatus = SHARED_WITH_ME). A shared rule only takes effect
+    once the receiving account associates it with a VPC, so a shared but
+    unassociated rule does NOT count as YES.
+
+    Returns (status, details):
+        YES             rule present and associated with >= 1 VPC
+        NOT ASSOCIATED  rule present (owned/shared) but no VPC association
+        NO              no matching rule in any scanned region
+        ERROR           could not confirm (API error) and no association found
     """
 
     target = TARGET_R53_DOMAIN.rstrip(".").lower()
 
-    found = []
+    associated = []
+    unassociated = []
     errors = []
 
     for region in REGIONS:
@@ -438,22 +449,65 @@ def check_r53_forward_rule(session):
                 if rule.get("RuleType") != "FORWARD":
                     continue
 
+                rule_id = rule.get("Id", "")
+
                 share = rule.get("ShareStatus", "NOT_SHARED")
 
-                found.append(
-                    f"{region}: {rule.get('Id', '')} "
+                label = (
+                    f"{region}: {rule_id} "
                     f"({share}, owner {rule.get('OwnerId', '')})"
                 )
+
+                try:
+
+                    associations = get_all_pages(
+                        resolver,
+                        "list_resolver_rule_associations",
+                        "ResolverRuleAssociations",
+                        Filters=[
+                            {
+                                "Name": "ResolverRuleId",
+                                "Values": [rule_id]
+                            }
+                        ]
+                    )
+
+                except Exception as exc:
+
+                    errors.append(
+                        f"{region}: association lookup for {rule_id} "
+                        f"failed: {exc}"
+                    )
+
+                    continue
+
+                vpcs = sorted(
+                    a.get("VPCId", "")
+                    for a in associations
+                    if a.get("Status") == "COMPLETE" and a.get("VPCId")
+                )
+
+                if vpcs:
+                    associated.append(
+                        f"{label} -> VPC(s): {', '.join(vpcs)}"
+                    )
+                else:
+                    unassociated.append(f"{label} -> no VPC association")
 
         except Exception as exc:
 
             errors.append(f"{region}: {exc}")
 
-    if found:
-        return "YES", "; ".join(found)
+    if associated:
+        return "YES", "; ".join(associated + unassociated)
 
     if errors:
-        return "ERROR", "Could not fully check - " + "; ".join(errors)
+        return "ERROR", "; ".join(
+            ["Could not fully check"] + unassociated + errors
+        )
+
+    if unassociated:
+        return "NOT ASSOCIATED", "; ".join(unassociated)
 
     return "NO", ""
 
@@ -727,7 +781,7 @@ def style_inventory(ws):
 
         if r53.value == "YES":
             r53.fill = SUCCESS_FILL
-        elif r53.value == "NO":
+        elif r53.value in ("NO", "NOT ASSOCIATED"):
             r53.fill = WARNING_FILL
         elif r53.value == "ERROR":
             r53.fill = ERROR_FILL
@@ -766,6 +820,9 @@ def build_summary_metrics(all_rows, accounts):
         r53_by_account[r["account_id"]] = r["r53_rule_exists"]
 
     r53_yes = sum(1 for s in r53_by_account.values() if s == "YES")
+    r53_unassoc = sum(
+        1 for s in r53_by_account.values() if s == "NOT ASSOCIATED"
+    )
     r53_no = sum(1 for s in r53_by_account.values() if s == "NO")
     r53_err = sum(1 for s in r53_by_account.values() if s == "ERROR")
 
@@ -806,11 +863,13 @@ def build_summary_metrics(all_rows, accounts):
          len(accounts_with_endpoint - accounts_with_wildcard), ""),
 
         (f"ROUTE 53 FORWARD RULE ({TARGET_R53_DOMAIN})", None, None),
-        ("Accounts WITH the forwarding rule", r53_yes,
-         "Owned by or shared with the account, any scanned region"),
+        ("Accounts WITH the rule, associated to a VPC", r53_yes,
+         "Rule owned by/shared with the account AND attached to >= 1 VPC"),
+        ("Accounts with the rule NOT associated to any VPC", r53_unassoc,
+         "Rule visible (e.g. shared) but not attached to a VPC"),
         ("Accounts WITHOUT the forwarding rule", r53_no, ""),
         ("Accounts where the check errored", r53_err, ""),
-        ("Accounts with the rule AND a wildcard-policy endpoint",
+        ("Accounts with the associated rule AND a wildcard-policy endpoint",
          len(yes_accounts & accounts_with_wildcard), ""),
     ]
 
