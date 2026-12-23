@@ -1,0 +1,118 @@
+For Panorama, you want to query the **managed firewall inventory**, not the Device Group configuration hierarchy.
+
+The distinction is important because Panorama Device Groups can be organizational containers used for nesting. They don't necessarily represent an actual firewall or managed device.
+
+The best approach is to use Panorama's **Operational API command&#x20;**`show devices all`.
+
+This returns the actual managed firewall inventory, rather than enumerating Device Groups and trying to determine which ones contain devices.
+
+### **1. API call**
+
+```http
+GET https://<PANORAMA>/api/?type=op&cmd=<show><devices><all></all></devices></show>&key=<API_KEY>
+```
+
+Or, URL-encode the XML command when constructing the request programmatically.
+
+This returns fields such as:
+
+- Serial number
+- Hostname
+- Management IP
+- Connected status
+- Model
+- PAN-OS version
+- HA information
+- VSYS information
+
+Official documentation: [Query a Firewall from Panorama](https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-use-cases/query-a-firewall-from-panorama-api?utm_source=chatgpt.com).
+
+### **2. If you only want connected firewalls**
+
+Use:
+
+```xml
+<show>
+  <devices>
+    <connected></connected>
+  </devices>
+</show>
+```
+
+However, I would recommend `show devices all` for an inventory. That way you don't lose firewalls that are temporarily disconnected.
+
+### **3. Python implementation**
+
+Since you're already working with Python for your Panorama integrations, here's a simple implementation using `requests` and `xml.etree`.
+
+```python
+import requests
+import xml.etree.ElementTree as ET
+
+PANORAMA = "https://panorama.company.com"
+API_KEY = "YOUR_API_KEY"
+
+def get_managed_devices():
+
+    url = f"{PANORAMA}/api/"
+
+    params = {
+        "type": "op",
+        "cmd": "<show><devices><all></all></devices></show>",
+        "key": API_KEY
+    }
+
+    response = requests.get(
+        url,
+        params=params,
+        verify=True,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    root = ET.fromstring(response.text)
+
+    if root.attrib.get("status") != "success":
+        raise Exception(response.text)
+
+    devices = []
+
+    for device in root.findall(".//devices/entry"):
+
+        devices.append({
+            "serial": device.findtext("serial"),
+            "hostname": device.findtext("hostname"),
+            "ip_address": device.findtext("ip-address"),
+            "connected": device.findtext("connected"),
+            "model": device.findtext("model"),
+            "sw_version": device.findtext("sw-version"),
+            "family": device.findtext("family"),
+            "multi_vsys": device.findtext("multi-vsys")
+        })
+
+    return devices
+
+
+devices = get_managed_devices()
+
+print(f"Managed devices found: {len(devices)}")
+
+for device in devices:
+    print(device)
+```
+
+### **4. How I'd structure your Panorama ingestion**
+
+I'd separate these two data sources:
+
+| Data source     | API                                                                                     | Purpose                                           |
+| --------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Managed devices | `show devices all`                                                                      | Actual firewall inventory                         |
+| Device Groups   | Configuration XPath `/config/devices/entry[@name='localhost.localdomain']/device-group` | Policy hierarchy and organizational relationships |
+
+This gives you two independent datasets that you can correlate using serial numbers and device group membership when needed.
+
+**My recommendation:** For your infrastructure inventory, make `show devices all` the authoritative source for firewall discovery. Don't use Device Group enumeration to determine how many firewalls Panorama manages.
+
+One additional benefit: you can retain empty Device Groups in your policy hierarchy without accidentally counting them as managed firewalls.
